@@ -147,6 +147,69 @@ class MetaSoundLiteralValue(unreal.StructBase):
     asset_paths = unreal.uproperty(unreal.Array(str))
 
 
+# Array defaults arrive wrapped in a one-field struct, {"values": [...]}.
+# An optional bare list (list[float] | None) is published as a JSON array
+# but cannot receive one: 5.8's JSON importer (JsonObjectConverter.cpp,
+# JsonValueToFPropertyWithContainer) fills a JSON array only into a
+# top-level array or set property, and the optional wrapper is neither, so
+# a non-empty array was refused ('could not convert incoming function input
+# params Json to a UStruct') and an empty one arrived as None. An optional
+# struct takes the importer's scalar path, where the wrapper is unwrapped
+# first and the array inside is a plain array property. Declaring the bare
+# list required would also convert, but would make every scalar call send
+# both arrays. The importer runs non-strict (ToolsetJson.cpp
+# JsonDataToStruct): a missing, misspelled or null 'values' field is
+# skipped, so {} arrives as an empty list; an empty list is therefore
+# refused rather than written. Fixed in 0.1.1.
+@unreal.ustruct()
+class MetaSoundFloatArray(unreal.StructBase):
+    """A float array value, sent as {"values": [0.25, 0.5]}."""
+    values = unreal.uproperty(
+        unreal.Array(float),
+        meta={'ToolTip': 'The floats, in order (at least one).'})
+
+    def __init__(self, values=None):
+        # 5.8.4 ignores constructor arguments on Python-defined structs
+        # (MetaSoundFloatArray(values=[1.0]) arrived empty, live-probed
+        # 2026-11-28); only attribute assignment sets a field.
+        super().__init__()
+        if values is not None:
+            self.values = list(values)
+
+
+@unreal.ustruct()
+class MetaSoundAssetPathArray(unreal.StructBase):
+    """An asset array value, sent as {"values": ["/Game/Sounds/A", ...]}."""
+    values = unreal.uproperty(
+        unreal.Array(str),
+        meta={'ToolTip': 'Asset object paths, in order (at least one).'})
+
+    def __init__(self, values=None):
+        # See MetaSoundFloatArray.__init__.
+        super().__init__()
+        if values is not None:
+            self.values = list(values)
+
+
+def _array_values(param: str, wrapped) -> list | None:
+    """The list inside an array wrapper, or None when it was left out.
+
+    Raises:
+        ValueError: if the wrapper holds no values. Over MCP that is also
+            what a missing, misspelled or null 'values' field arrives as,
+            so it is refused instead of clearing the default.
+    """
+    if wrapped is None:
+        return None
+    values = list(wrapped.values)
+    if not values:
+        raise ValueError(
+            f'{param} has no values. Send at least one, as '
+            f'{{"values": [...]}} (an empty, misspelled or null "values" '
+            'field arrives empty).')
+    return values
+
+
 @unreal.ustruct()
 class AuditionStatus(unreal.StructBase):
     """State of one audition session."""
@@ -1173,8 +1236,9 @@ class MetaSoundsToolset(unreal.ToolsetDefinition):
                                bool_value: bool | None = None,
                                string_value: str | None = None,
                                asset_path: str | None = None,
-                               float_array: list[float] | None = None,
-                               asset_paths: list[str] | None = None,
+                               float_array: MetaSoundFloatArray | None = None,
+                               asset_paths: (MetaSoundAssetPathArray
+                                             | None) = None,
                                ) -> MetaSoundLiteralValue:
         """Set a node input's default (used when the pin is unconnected).
 
@@ -1191,9 +1255,10 @@ class MetaSoundsToolset(unreal.ToolsetDefinition):
             bool_value: Value for 'Bool' pins.
             string_value: Value for 'String' pins.
             asset_path: Asset object path for object pins like 'WaveAsset'.
-            float_array: Values for 'Float:Array' pins.
+            float_array: Values for 'Float:Array' pins, sent as
+                {"values": [0.25, 0.5]}.
             asset_paths: Asset paths for object array pins like
-                'WaveAsset:Array'.
+                'WaveAsset:Array', sent as {"values": ["/Game/A", ...]}.
 
         Returns:
             The default read back from the document after setting.
@@ -1204,7 +1269,8 @@ class MetaSoundsToolset(unreal.ToolsetDefinition):
         _core.check_result(result, f"find input pin '{input_name}'")
         literal = _core.make_literal(
             float_value, int_value, bool_value, string_value, asset_path,
-            float_array, asset_paths)
+            _array_values('float_array', float_array),
+            _array_values('asset_paths', asset_paths))
         _, data_type, result = builder.get_node_input_data(pin)
         _core.check_result(result, f"read data type of '{input_name}'")
         _core.ensure_literal_fits(str(data_type), literal)
@@ -1253,8 +1319,8 @@ class MetaSoundsToolset(unreal.ToolsetDefinition):
                         bool_value: bool | None = None,
                         string_value: str | None = None,
                         asset_path: str | None = None,
-                        float_array: list[float] | None = None,
-                        asset_paths: list[str] | None = None,
+                        float_array: MetaSoundFloatArray | None = None,
+                        asset_paths: MetaSoundAssetPathArray | None = None,
                         is_constructor: bool = False,
                         ) -> MetaSoundGraphMemberInfo:
         """Add a graph input (a parameter settable from Blueprint/code).
@@ -1272,8 +1338,10 @@ class MetaSoundsToolset(unreal.ToolsetDefinition):
             bool_value: Default for 'Bool' inputs.
             string_value: Default for 'String' inputs.
             asset_path: Default asset for object inputs like 'WaveAsset'.
-            float_array: Default for 'Float:Array' inputs.
-            asset_paths: Defaults for object arrays like 'WaveAsset:Array'.
+            float_array: Default for 'Float:Array' inputs, sent as
+                {"values": [0.25, 0.5]}.
+            asset_paths: Defaults for object arrays like 'WaveAsset:Array',
+                sent as {"values": ["/Game/A", ...]}.
             is_constructor: True pins the value at construction (no runtime
                 changes; only wires to constructor pins).
 
@@ -1283,7 +1351,9 @@ class MetaSoundsToolset(unreal.ToolsetDefinition):
         """
         builder = _core.get_builder(builder_name)
         typed_values = (float_value, int_value, bool_value, string_value,
-                        asset_path, float_array, asset_paths)
+                        asset_path,
+                        _array_values('float_array', float_array),
+                        _array_values('asset_paths', asset_paths))
         if any(v is not None for v in typed_values):
             literal = _core.make_literal(*typed_values)
             _core.ensure_literal_fits(data_type, literal)
@@ -1363,8 +1433,9 @@ class MetaSoundsToolset(unreal.ToolsetDefinition):
                                 bool_value: bool | None = None,
                                 string_value: str | None = None,
                                 asset_path: str | None = None,
-                                float_array: list[float] | None = None,
-                                asset_paths: list[str] | None = None,
+                                float_array: MetaSoundFloatArray | None = None,
+                                asset_paths: (MetaSoundAssetPathArray
+                                              | None) = None,
                                 ) -> MetaSoundLiteralValue:
         """Set a graph input's default value (one typed value only).
 
@@ -1379,8 +1450,10 @@ class MetaSoundsToolset(unreal.ToolsetDefinition):
             bool_value: Value for 'Bool' inputs.
             string_value: Value for 'String' inputs.
             asset_path: Asset path for object inputs.
-            float_array: Values for 'Float:Array' inputs.
-            asset_paths: Asset paths for object array inputs.
+            float_array: Values for 'Float:Array' inputs, sent as
+                {"values": [0.25, 0.5]}.
+            asset_paths: Asset paths for object array inputs, sent as
+                {"values": ["/Game/A", ...]}.
 
         Returns:
             The default read back from the document after setting.
@@ -1388,7 +1461,8 @@ class MetaSoundsToolset(unreal.ToolsetDefinition):
         builder = _core.get_builder(builder_name)
         literal = _core.make_literal(
             float_value, int_value, bool_value, string_value, asset_path,
-            float_array, asset_paths)
+            _array_values('float_array', float_array),
+            _array_values('asset_paths', asset_paths))
         result = builder.set_graph_input_default(name, literal)
         _core.check_result(result, f"set graph input default '{name}'")
         read_back, result = builder.get_graph_input_default(name)

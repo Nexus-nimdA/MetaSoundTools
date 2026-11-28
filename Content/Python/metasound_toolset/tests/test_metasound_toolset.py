@@ -20,9 +20,13 @@ import uuid
 
 import unreal
 
+from toolset_registry._registry_interface import (
+    ToolsetToolInvocationError, execute_tool)
 from toolset_registry.tests.toolset_testcase import ToolCallTestCase
 
 from metasound_toolset import _core, node_catalog, rendering, surface
+from metasound_toolset.toolset import (
+    MetaSoundAssetPathArray, MetaSoundFloatArray)
 from metasound_toolset.toolset import MetaSoundsToolset as TS
 
 # A SoundWave that ships with every engine install.
@@ -1022,6 +1026,256 @@ class TestLiteralTypes(MetaSoundToolsetTestCase):
         TS.add_graph_input(name, 'Gain', 'Float', float_value=1.0)
         self.assertEqual(
             [b for b in TS.list_builders() if b.startswith('__msts')], [])
+
+
+#: The name the toolset is registered under; MCP's tools/call reaches it
+#: through the same ToolsetRegistry::ExecuteTool that execute_tool drives.
+_TOOLSET_NAME = f'{TS.__module__}.{TS.__name__}'
+
+
+def _published_tool(tool: str) -> dict:
+    schema = json.loads(unreal.ToolsetRegistry.get_toolset_json_schema(TS))
+    full = f'{_TOOLSET_NAME}.{tool}'
+    return next(t for t in schema['tools'] if t['name'] == full)
+
+
+def _wire_list(tool: str, param: str, values: list) -> object:
+    """The JSON a client sends for a list parameter, shaped by the schema.
+
+    A client builds its arguments from the published inputSchema, so the
+    test does too: a bare array where the schema says 'array', the list
+    wrapped in its one array field where the schema says 'object'.
+    """
+    prop = _published_tool(tool)['inputSchema']['properties'][param]
+    if prop.get('type') == 'array':
+        return list(values)
+    fields = [k for k, v in prop.get('properties', {}).items()
+              if v.get('type') == 'array']
+    # The tool descriptions name the field: {"values": [...]}.
+    if fields != ['values']:
+        raise AssertionError(
+            f"{tool}.{param}: expected one 'values' array field in "
+            f'{json.dumps(prop)}')
+    return {fields[0]: list(values)}
+
+
+class TestArraysOverTheWire(MetaSoundToolsetTestCase):
+    """Array literals sent as JSON, the way MCP delivers them (fixed in
+    0.1.1).
+
+    0.1.0 declared float_array / asset_paths as `list[...] | None`. The
+    engine's JSON importer (JsonObjectConverter.cpp, 5.8) takes a JSON
+    array into a top-level array or set property only: an optional array
+    is a FOptionalProperty, so the array was read as a C-style static array
+    of dimension 1 and its first scalar handed to the inner array, which
+    refused it - 'could not convert incoming function input params Json to
+    a UStruct'. An empty array read zero items and arrived as None. Every
+    direct-Python test passed, because Python never crosses that importer.
+    These tests send real JSON through ToolsetRegistry.execute_tool.
+    """
+
+    async def _call(self, tool: str, **arguments) -> dict:
+        try:
+            result = await execute_tool(_TOOLSET_NAME, tool, arguments)
+        except ToolsetToolInvocationError as error:
+            self.fail(f'{tool} refused over the wire: {error}')
+        return result['returnValue']
+
+    def test_no_optional_parameter_is_published_as_a_bare_array(self):
+        # The importer cannot fill a non-empty array behind an optional
+        # wrapper, so an optional list must not be published as one.
+        schema = json.loads(
+            unreal.ToolsetRegistry.get_toolset_json_schema(TS))
+        offenders = []
+        for tool in schema['tools']:
+            inputs = tool['inputSchema']
+            required = set(inputs.get('required', []))
+            for param, prop in inputs.get('properties', {}).items():
+                if param not in required and prop.get('type') == 'array':
+                    offenders.append(
+                        f"{tool['name'].rsplit('.', 1)[-1]}.{param}")
+        self.assertEqual(offenders, [])
+
+    def _random_get(self) -> tuple[str, str, str, str]:
+        name = self._source()
+        node = TS.add_node(name, 'Array', 'Random Get', 'WaveAsset:Array')
+        weights = next(p.name for p in node.inputs
+                       if p.data_type == 'Float:Array')
+        waves = next(p.name for p in node.inputs
+                     if p.data_type == 'WaveAsset:Array')
+        return name, node.node_id, weights, waves
+
+    async def test_set_node_input_default_takes_a_float_array(self):
+        name, node_id, weights, _ = self._random_get()
+        value = await self._call(
+            'set_node_input_default', builder_name=name, node_id=node_id,
+            input_name=weights,
+            float_array=_wire_list('set_node_input_default', 'float_array',
+                                   [0.25, 0.5, 1.0]))
+        self.assertEqual(value['float_array'], [0.25, 0.5, 1.0])
+        read = TS.get_node_input_default(name, node_id, weights)
+        self.assertEqual(list(read.float_array), [0.25, 0.5, 1.0])
+
+    async def test_set_node_input_default_takes_asset_paths(self):
+        if not _engine_wave_available():
+            self.skipTest(f'{ENGINE_WAVE} not available')
+        name, node_id, _, waves = self._random_get()
+        value = await self._call(
+            'set_node_input_default', builder_name=name, node_id=node_id,
+            input_name=waves,
+            asset_paths=_wire_list('set_node_input_default', 'asset_paths',
+                                   [ENGINE_WAVE, ENGINE_WAVE]))
+        self.assertEqual(len(value['asset_paths']), 2)
+        self.assertTrue(all('WhiteNoise' in p for p in value['asset_paths']))
+        read = TS.get_node_input_default(name, node_id, waves)
+        self.assertEqual(len(list(read.asset_paths)), 2)
+
+    async def test_add_graph_input_takes_a_float_array(self):
+        name = self._source()
+        await self._call(
+            'add_graph_input', builder_name=name, name='Weights',
+            data_type='Float:Array',
+            float_array=_wire_list('add_graph_input', 'float_array',
+                                   [0.1, 0.9]))
+        read = TS.get_graph_input_default(name, 'Weights')
+        self.assertEqual([round(v, 4) for v in read.float_array],
+                         [0.1, 0.9])
+
+    async def test_add_graph_input_takes_asset_paths(self):
+        if not _engine_wave_available():
+            self.skipTest(f'{ENGINE_WAVE} not available')
+        name = self._source()
+        await self._call(
+            'add_graph_input', builder_name=name, name='Sounds',
+            data_type='WaveAsset:Array',
+            asset_paths=_wire_list('add_graph_input', 'asset_paths',
+                                   [ENGINE_WAVE]))
+        read = TS.get_graph_input_default(name, 'Sounds')
+        self.assertEqual(len(list(read.asset_paths)), 1)
+
+    async def test_set_graph_input_default_takes_a_float_array(self):
+        name = self._source()
+        TS.add_graph_input(name, 'Weights', 'Float:Array')
+        value = await self._call(
+            'set_graph_input_default', builder_name=name, name='Weights',
+            float_array=_wire_list('set_graph_input_default', 'float_array',
+                                   [2.0, 4.0, 8.0]))
+        self.assertEqual(value['float_array'], [2.0, 4.0, 8.0])
+        read = TS.get_graph_input_default(name, 'Weights')
+        self.assertEqual(list(read.float_array), [2.0, 4.0, 8.0])
+
+    async def test_set_graph_input_default_takes_asset_paths(self):
+        if not _engine_wave_available():
+            self.skipTest(f'{ENGINE_WAVE} not available')
+        name = self._source()
+        TS.add_graph_input(name, 'Sounds', 'WaveAsset:Array')
+        value = await self._call(
+            'set_graph_input_default', builder_name=name, name='Sounds',
+            asset_paths=_wire_list('set_graph_input_default', 'asset_paths',
+                                   [ENGINE_WAVE, ENGINE_WAVE, ENGINE_WAVE]))
+        self.assertEqual(len(value['asset_paths']), 3)
+        read = TS.get_graph_input_default(name, 'Sounds')
+        self.assertEqual(len(list(read.asset_paths)), 3)
+
+    async def _refused(self, tool: str, **arguments) -> str:
+        with self.assertRaises(ToolsetToolInvocationError) as cm:
+            await execute_tool(_TOOLSET_NAME, tool, arguments)
+        return str(cm.exception)
+
+    async def test_an_empty_or_malformed_wrapper_is_refused(self):
+        # The importer runs non-strict: {}, a null 'values' and a misspelled
+        # field all arrive as an empty list, the same as {"values": []}. A
+        # write of nothing would silently clear the default, so each is
+        # refused and the old value stays (review of the 0.1.1 diff, MED).
+        name = self._source()
+        TS.add_graph_input(name, 'Weights', 'Float:Array',
+                           float_array=MetaSoundFloatArray(values=[1.0]))
+        self.assertEqual(
+            list(TS.get_graph_input_default(name, 'Weights').float_array),
+            [1.0])
+        for shape in ({'values': []}, {}, {'values': None},
+                      {'value': [0.5]}):
+            error = await self._refused(
+                'set_graph_input_default', builder_name=name,
+                name='Weights', float_array=shape)
+            self.assertIn('float_array has no values', error)
+        self.assertEqual(
+            list(TS.get_graph_input_default(name, 'Weights').float_array),
+            [1.0])
+        node = TS.add_node(name, 'Array', 'Random Get', 'WaveAsset:Array')
+        error = await self._refused(
+            'set_node_input_default', builder_name=name,
+            node_id=node.node_id, input_name='In Array', asset_paths={})
+        self.assertIn('asset_paths has no values', error)
+        error = await self._refused(
+            'add_graph_input', builder_name=name, name='Fresh',
+            data_type='Float:Array', float_array={'values': []})
+        self.assertIn('float_array has no values', error)
+        self.assertNotIn(
+            'Fresh', [m.name for m in TS.get_graph_info(name).inputs])
+
+    def test_python_callers_pass_the_wrapper(self):
+        # execute_tool_script and other in-editor Python reach the tools
+        # without JSON; they construct the wrapper struct.
+        # 5.8.4 drops constructor arguments on Python-defined structs, so
+        # the wrappers set their field themselves; without that, both
+        # spellings below would silently write an empty array.
+        name = self._source()
+        TS.add_graph_input(name, 'Weights', 'Float:Array')
+        value = TS.set_graph_input_default(
+            name, 'Weights',
+            float_array=MetaSoundFloatArray(values=[0.5, 0.25]))
+        self.assertEqual(list(value.float_array), [0.5, 0.25])
+        value = TS.set_graph_input_default(
+            name, 'Weights', float_array=MetaSoundFloatArray([0.125]))
+        self.assertEqual(list(value.float_array), [0.125])
+        self.assertEqual(list(MetaSoundFloatArray().values), [])
+        if _engine_wave_available():
+            TS.add_graph_input(name, 'Sounds', 'WaveAsset:Array')
+            value = TS.set_graph_input_default(
+                name, 'Sounds',
+                asset_paths=MetaSoundAssetPathArray(values=[ENGINE_WAVE]))
+            self.assertEqual(len(list(value.asset_paths)), 1)
+        # 0.1.0's bare-list spelling fails loudly and writes nothing: the
+        # UFUNCTION boundary refuses the list before the body runs
+        # ("Cannot nativize 'list' as 'MetaSoundFloatArray'", 5.8.4).
+        with self.assertRaises(TypeError):
+            TS.set_graph_input_default(name, 'Weights', float_array=[9.0])
+        self.assertEqual(
+            list(TS.get_graph_input_default(name, 'Weights').float_array),
+            [0.125])
+
+    async def test_a_bare_array_is_refused_not_misread(self):
+        # A client still sending 0.1.0's bare array gets a refusal, and
+        # nothing is written.
+        name = self._source()
+        TS.add_graph_input(name, 'Weights', 'Float:Array',
+                           float_array=MetaSoundFloatArray(values=[1.0]))
+        with self.assertRaises(ToolsetToolInvocationError):
+            await execute_tool(
+                _TOOLSET_NAME, 'set_graph_input_default',
+                {'builder_name': name, 'name': 'Weights',
+                 'float_array': [0.25, 0.5]})
+        self.assertEqual(
+            list(TS.get_graph_input_default(name, 'Weights').float_array),
+            [1.0])
+
+    async def test_scalar_calls_over_the_wire_need_no_array_argument(self):
+        # The fix must not make the array parameters required: a scalar
+        # call omits them, as it always has.
+        name = self._source()
+        node = TS.add_node(name, 'UE', 'Decibels to Linear Gain', 'Float')
+        pin = next(p.name for p in node.inputs if p.data_type == 'Float')
+        value = await self._call(
+            'set_node_input_default', builder_name=name,
+            node_id=node.node_id, input_name=pin, float_value=-6.0)
+        self.assertAlmostEqual(value['float_value'], -6.0, places=4)
+        await self._call('add_graph_input', builder_name=name, name='Gain',
+                         data_type='Float', float_value=0.5)
+        value = await self._call('set_graph_input_default',
+                                 builder_name=name, name='Gain',
+                                 float_value=0.75)
+        self.assertAlmostEqual(value['float_value'], 0.75, places=4)
 
 
 class TestToolSurfacePin(MetaSoundToolsetTestCase):
