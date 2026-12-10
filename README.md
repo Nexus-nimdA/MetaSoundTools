@@ -174,7 +174,7 @@ Ask it to save, and `build_to_asset` writes the asset you named.
 
 ## Tests
 
-The plugin ships its test suite: 246 tests covering every tool on its
+The plugin ships its test suite: 257 tests covering every tool on its
 success path and on its refusals. Run it headless:
 
 ```bash

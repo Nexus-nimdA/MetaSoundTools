@@ -241,6 +241,10 @@ SHA-256 of the source archive, and the tool surface hash for the engine
 version that release was tested on. For 0.1.0, tested on 5.8.4, the tool
 surface hash is
 `c8d4966a4b479ad0f5e91212b073233f0d239d3e23352fe3f4ceba5f07de895d`.
+For 0.1.1, tested on 5.8.4, it is
+`71ec73e835b2aee4e2e7d5bc8773b9ebfbdda41c87c3b54e2a38dc20beaa6021` —
+the movement from 0.1.0 is exactly the three tools whose array parameters
+gained optional wrapper structs, and nothing else.
 
 ## Reporting a vulnerability
 

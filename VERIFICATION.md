@@ -4,9 +4,17 @@ This page says what was actually checked before 0.1.0 shipped, on what, and
 where the limits of that checking are. [SECURITY.md](SECURITY.md) is the
 companion page: what the tools can reach and what stays your responsibility.
 
+**0.1.1 scope note:** the 0.1.1 diff was verified with red-first tests
+(suite 246 → 257, run the same way on both projects), one independent
+pre-commit review, and a three-pass independent read loop whose boards
+filed nothing against production code — every finding landed in test or
+documentation layers and was fixed before release. The ten rounds of
+independent cold review described below cover 0.1.0.
+
 ## The test suite
 
-The release code passed its full suite, 246 tests, on **two different
+The release code passed its full suite — 257 tests as of 0.1.1, 246 at
+0.1.0 — on **two different
 UE 5.8.4 projects** with different plugin and content configurations: one
 close to a plain project, one carrying Game Features and asset-reference
 restrictions. Runs are headless (`-NullRHI`, `-Unattended`), each on a
@@ -19,7 +27,7 @@ Two details make those numbers worth more than a green summary line:
   that times out is recorded as a pass while the tests queued behind it
   never run. The suite harness raises that to 120 seconds per test, and the
   run evidence counts the editor log's own per-test unittest verdicts
-  against the number of tests. A green run here means all 246 verdicts were
+  against the number of tests. A green run here means every verdict was
   present and OK on each project, not that a controller summary said so.
 - **Regression tests are shown failing first.** Tests written for a fix are
   run against the pre-fix code and must fail at their intended assertion
